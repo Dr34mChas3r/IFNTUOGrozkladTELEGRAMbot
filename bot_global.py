@@ -44,6 +44,10 @@ WEEKLY_NOTIFICATION_DAY = 0
 SCHEDULE_CHECK_INTERVAL = 30 * 60
 MAX_PINNED_MESSAGES = 5
 
+# Вікно моніторингу лінків перед початком та після початку пари (у хвилинах)
+REMINDER_LEAD_MINUTES = 5.5
+REMINDER_POST_START_MINUTES = 15.0
+
 PAIR_TIMES = {
     1: ("08:00", "09:20"),
     2: ("09:30", "10:50"),
@@ -340,7 +344,7 @@ class NungParser:
         try:
             payload = {
                 'n': '700', 'faculty': '0', 'teacher': '', 'course': '0',
-                'group': group_name.encode('windows-1251'),
+                'group': group_name.encode('windows-1251', errors='replace'),
                 'sdate': start_date.strftime('%d.%m.%Y'),
                 'edate': end_date.strftime('%d.%m.%Y')
             }
@@ -602,15 +606,15 @@ class ScheduleFormatter:
     @classmethod
     def _build_event_details(cls, event: ScheduleEvent, strikethrough: bool = False) -> str:
         lines = []
-        subj_line = f"📚 {event.subject}"
+        subj_line = f"📚 {html.escape(event.subject)}"
         
         if event.is_unselected:
-             subj_line = f"📓 [НЕ ОБРАНО] {event.subject}"
+            subj_line = f"📓 [НЕ ОБРАНО] {html.escape(event.subject)}"
              
         if event.group:
-            subj_line += f" {event.group}"
+            subj_line += f" {html.escape(event.group)}"
         if event.event_type:
-            subj_line += f" ({event.event_type})"
+            subj_line += f" ({html.escape(event.event_type)})"
             
         if strikethrough:
             lines.append(f"<s>{subj_line}</s>")
@@ -621,19 +625,23 @@ class ScheduleFormatter:
             
             if not event.is_unselected:
                 if event.teacher:
-                    lines.append(f"👤🎓 {event.teacher}")
+                    lines.append(f"👤🎓 {html.escape(event.teacher)}")
                 if event.room:
-                    lines.append(f"📍 {event.room}")
+                    lines.append(f"📍 {html.escape(event.room)}")
                 if event.links:
                     for link in event.links:
+                        safe_link = html.escape(link, quote=True)
+                        link_lower = link.lower()
                         link_name = "Посилання на пару 🔗"
-                        if "zoom" in link:
+                        if "zoom" in link_lower:
                             link_name = "Zoom 🎥"
-                        elif "meet.google" in link:
+                        elif "meet.google" in link_lower:
                             link_name = "Google Meet 🎥"
-                        elif "teams" in link:
+                        elif "teams" in link_lower:
                             link_name = "Teams 🎥"
-                        lines.append(f'<a href="{link}">{link_name}</a>')
+                        elif "dn.nung.edu.ua" in link_lower or "moodle" in link_lower:
+                            link_name = "Moodle 📚"
+                        lines.append(f'<a href="{safe_link}">{link_name}</a>')
 
         return "\n".join(lines)
 
@@ -678,6 +686,9 @@ class ScheduleBot:
         self.image_generator = ScheduleImageGenerator(font_path="Roboto-Regular.ttf") if ScheduleImageGenerator else None
         self.application = None
         self._schedule_check_running = False
+        # Стан відправлених нагадувань та лінків за поточний день:
+        # key: (chat_id, lesson_date, event_unique_key) -> {"reminder_sent": bool, "sent_links": set, "msg_id": Optional[int]}
+        self._reminder_state: Dict[tuple, dict] = {}
 
     @staticmethod
     def _subgroup_label(group: str) -> str:
@@ -899,46 +910,154 @@ class ScheduleBot:
         finally:
             self._schedule_check_running = False
 
+    def _is_within_pair_window(self, now: datetime) -> bool:
+        today = now.date()
+        for start_str, _ in PAIR_TIMES.values():
+            h, m = map(int, start_str.split(":"))
+            pair_start = TIMEZONE.localize(datetime.combine(today, time(h, m)))
+            delta_min = (pair_start - now).total_seconds() / 60.0
+            if -REMINDER_POST_START_MINUTES <= delta_min <= REMINDER_LEAD_MINUTES:
+                return True
+
+        for cached_events in self.cache_manager._group_caches.values():
+            for e in cached_events:
+                if e.start_time.date() == today:
+                    delta_min = (e.start_time - now).total_seconds() / 60.0
+                    if -REMINDER_POST_START_MINUTES <= delta_min <= REMINDER_LEAD_MINUTES:
+                        return True
+        return False
+
     async def _class_reminder_job(self, context: ContextTypes.DEFAULT_TYPE):
         now = datetime.now(TIMEZONE)
-        
-        # Вікно 5 хвилин (± 30 секунд для компенсації можливих відхилень циклу)
-        target_start = now + timedelta(minutes=4, seconds=30)
-        target_end = now + timedelta(minutes=5, seconds=30)
+        today = now.date()
 
-        users_to_remind = {}
+        # Очищаємо застарілий стан нагадувань за попередні дні
+        stale_keys = [k for k in self._reminder_state if k[1] < today]
+        for k in stale_keys:
+            del self._reminder_state[k]
+
+        # За межами вікна [-15 хв; +5.5 хв] від старту пар не навантажуємо сервер деканату
+        if not self._is_within_pair_window(now):
+            return
+
+        # Зберігаємо і group_id, і реальний group_name (без нього HTML-парсер лінків не працює)
+        groups_to_remind: Dict[str, dict] = {}
         for chat_id, s in self.user_manager.users.items():
             # Нагадування працюють ТІЛЬКИ в приватних повідомленнях (chat_id > 0)
             if chat_id > 0 and getattr(s, 'class_reminders', True) and s.group_id:
-                users_to_remind.setdefault(s.group_id, []).append(chat_id)
+                entry = groups_to_remind.setdefault(s.group_id, {'group_name': s.group_name, 'chat_ids': []})
+                if not entry['group_name'] and s.group_name:
+                    entry['group_name'] = s.group_name
+                entry['chat_ids'].append(chat_id)
 
-        for group_id, chat_ids in users_to_remind.items():
+        for group_id, info in groups_to_remind.items():
+            group_name = info['group_name']
+            chat_ids = info['chat_ids']
+
             try:
-                events = await self._get_events(group_id, group_name="System", start_date=now.date(), end_date=now.date())
+                # Витягуємо свіжий розклад і свіжі лінки з HTML-сторінки деканату на сьогодні
+                events = await self._get_events(
+                    group_id,
+                    group_name=group_name,
+                    start_date=today,
+                    end_date=today
+                )
                 if not events:
                     continue
 
                 for e in events:
-                    if target_start <= e.start_time <= target_end:
-                        # Перевірка на загальноуніверситетську дистанційну лекцію
-                        is_general = (e.event_type in ['Л', 'Лекція', 'Л+Пр']) or ('загальноуніверситетськ' in e.subject.lower())
-                        
-                        if e.is_remote and not e.is_cancelled and is_general:
-                            for chat_id in chat_ids:
-                                s = self.user_manager.get_user_settings(chat_id)
-                                disabled_list = getattr(s, 'disabled_electives', [])
-                                
-                                # Якщо це вибіркова дисципліна і користувач її відключив - ігноруємо
-                                if e.is_elective and e.subject in disabled_list:
-                                    continue
-                                
-                                text = (f"🔔 <b>Нагадування!</b>\n\n"
-                                        f"Через 5 хвилин почнеться дистанційна пара:\n"
-                                        f"{self.formatter._build_event_details(e)}")
+                    delta_min = (e.start_time - now).total_seconds() / 60.0
+
+                    # Активне вікно: за 5.5 хв до пари і до 15 хв після її початку
+                    if not (-REMINDER_POST_START_MINUTES <= delta_min <= REMINDER_LEAD_MINUTES):
+                        continue
+
+                    is_general = (e.event_type in ['Л', 'Лекція', 'Л+Пр']) or ('загальноуніверситетськ' in e.subject.lower())
+                    has_online_marker = e.is_remote or bool(e.links)
+
+                    if not (has_online_marker and not e.is_cancelled and is_general):
+                        continue
+
+                    current_links = [l.strip() for l in (e.links or []) if l and l.strip()]
+                    event_key = e.get_unique_key()
+
+                    for chat_id in chat_ids:
+                        s = self.user_manager.get_user_settings(chat_id)
+                        disabled_list = getattr(s, 'disabled_electives', [])
+
+                        # Якщо це вибіркова дисципліна і користувач її відключив — ігноруємо
+                        if e.is_elective and e.subject in disabled_list:
+                            continue
+
+                        state_key = (chat_id, today, event_key)
+                        state = self._reminder_state.setdefault(
+                            state_key,
+                            {'reminder_sent': False, 'sent_links': set(), 'msg_id': None}
+                        )
+                        new_links = [l for l in current_links if l not in state['sent_links']]
+
+                        # ЕТАП 1: Основне нагадування за ~5 хв до пари (або щойно з'явився лінк після старту)
+                        if not state['reminder_sent']:
+                            if delta_min <= -2.0 and not new_links:
+                                continue
+
+                            header = (
+                                "Через 5 хвилин почнеться дистанційна пара:"
+                                if delta_min > 0
+                                else "Дистанційна пара вже розпочалася:"
+                            )
+                            text = (
+                                f"🔔 <b>Нагадування!</b>\n\n"
+                                f"{header}\n"
+                                f"{self.formatter._build_event_details(e)}"
+                            )
+                            if not current_links:
+                                text += "\n⏳ <i>Посилання ще не додано — надішлю, щойно викладач додасть його.</i>"
+
+                            try:
+                                msg = await context.bot.send_message(
+                                    chat_id=chat_id,
+                                    text=text,
+                                    parse_mode=ParseMode.HTML,
+                                    disable_web_page_preview=True
+                                )
+                                state['reminder_sent'] = True
+                                state['sent_links'].update(current_links)
+                                state['msg_id'] = msg.message_id
+                            except Exception as err:
+                                logger.error(f"Не вдалося відправити нагадування користувачу {chat_id}: {err}")
+
+                        # ЕТАП 2: Нагадування вже було, але викладач додав або оновив лінк пізніше
+                        elif new_links:
+                            prefix = (
+                                "🔗 <b>З'явилося посилання на пару!</b>"
+                                if not state['sent_links']
+                                else "🔄 <b>Оновилося посилання на пару!</b>"
+                            )
+                            text = (
+                                f"{prefix}\n\n"
+                                f"{self.formatter._build_event_details(e)}"
+                            )
+                            try:
                                 try:
-                                    await context.bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-                                except Exception as err:
-                                    logger.error(f"Не вдалося відправити нагадування користувачу {chat_id}: {err}")
+                                    await context.bot.send_message(
+                                        chat_id=chat_id,
+                                        text=text,
+                                        parse_mode=ParseMode.HTML,
+                                        disable_web_page_preview=True,
+                                        reply_to_message_id=state['msg_id']
+                                    )
+                                except Exception:
+                                    await context.bot.send_message(
+                                        chat_id=chat_id,
+                                        text=text,
+                                        parse_mode=ParseMode.HTML,
+                                        disable_web_page_preview=True
+                                    )
+                                state['sent_links'].update(current_links)
+                            except Exception as err:
+                                logger.error(f"Не вдалося дослати лінк користувачу {chat_id}: {err}")
+
             except Exception as ex:
                 logger.error(f"Помилка під час відправки нагадувань для групи {group_id}: {ex}")
 
