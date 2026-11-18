@@ -16,6 +16,7 @@ import urllib3
 from bs4 import BeautifulSoup, Tag
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, ChatMember
 from telegram.constants import ChatType, ParseMode
+from telegram.error import NetworkError, TimedOut, RetryAfter, Conflict
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
 from dotenv import load_dotenv
 import pytz
@@ -43,6 +44,11 @@ WEEKLY_NOTIFICATION_TIME = time(17, 0, tzinfo=TIMEZONE)
 WEEKLY_NOTIFICATION_DAY = 0
 SCHEDULE_CHECK_INTERVAL = 30 * 60
 MAX_PINNED_MESSAGES = 5
+
+# Глобальне керування дебагом (за замовчуванням ВИМКНЕНО, щоб уникнути спаму помилками)
+DEFAULT_GLOBAL_DEBUG = os.getenv('DEBUG_MODE', 'false').strip().lower() in ('1', 'true', 'yes', 'on')
+_admin_id_raw = os.getenv('ADMIN_CHAT_ID', '').strip()
+ADMIN_CHAT_ID: Optional[int] = int(_admin_id_raw) if _admin_id_raw.lstrip('-').isdigit() else None
 
 # Вікно моніторингу лінків перед початком та після початку пари (у хвилинах)
 REMINDER_LEAD_MINUTES = 5.5
@@ -686,9 +692,34 @@ class ScheduleBot:
         self.image_generator = ScheduleImageGenerator(font_path="Roboto-Regular.ttf") if ScheduleImageGenerator else None
         self.application = None
         self._schedule_check_running = False
+        self.global_debug: bool = DEFAULT_GLOBAL_DEBUG
         # Стан відправлених нагадувань та лінків за поточний день:
         # key: (chat_id, lesson_date, event_unique_key) -> {"reminder_sent": bool, "sent_links": set, "msg_id": Optional[int]}
         self._reminder_state: Dict[tuple, dict] = {}
+
+    def can_manage_global_debug(self, chat_id: Optional[int]) -> bool:
+        if chat_id is None or chat_id < 0:
+            return False
+        if ADMIN_CHAT_ID is not None:
+            return chat_id == ADMIN_CHAT_ID
+        return True
+
+    def can_send_debug(self, chat_id: Optional[int] = None) -> bool:
+        if not self.global_debug:
+            return False
+        if ADMIN_CHAT_ID is not None:
+            return chat_id == ADMIN_CHAT_ID
+        if chat_id is None or chat_id < 0:
+            return False
+        s = self.user_manager.get_user_settings(chat_id)
+        return bool(getattr(s, 'debug_mode', False))
+
+    def set_global_debug(self, enabled: bool):
+        self.global_debug = enabled
+        if not enabled:
+            for uid, s in list(self.user_manager.users.items()):
+                if getattr(s, 'debug_mode', False):
+                    self.user_manager.update_user_setting(uid, 'debug_mode', False)
 
     @staticmethod
     def _subgroup_label(group: str) -> str:
@@ -744,14 +775,17 @@ class ScheduleBot:
 
     def set_application(self, application):
         self.application = application
+        self.application.bot_data['bot_instance'] = self
         self.application.job_queue.run_daily(self._daily_notification_job, time=DAILY_NOTIFICATION_TIME)
         self.application.job_queue.run_daily(self._weekly_notification_job, time=WEEKLY_NOTIFICATION_TIME, days=[WEEKLY_NOTIFICATION_DAY])
         self.application.job_queue.run_repeating(self._check_schedule_changes_job, interval=SCHEDULE_CHECK_INTERVAL, first=30)
         self.application.job_queue.run_repeating(self._class_reminder_job, interval=60, first=15)
 
     async def _is_user_admin(self, update: Update) -> bool:
-        if update.effective_chat.type == ChatType.PRIVATE:
+        if not update.effective_chat or update.effective_chat.type == ChatType.PRIVATE:
             return True
+        if not update.effective_user:
+            return False
         try:
             member = await update.effective_chat.get_member(update.effective_user.id)
             return member.status in [ChatMember.OWNER, ChatMember.ADMINISTRATOR]
@@ -767,7 +801,7 @@ class ScheduleBot:
             )
         except Exception as e:
             logger.error(f"Помилка отримання/парсингу: {e}")
-            debug_info = f"❌ Деканат недоступний або повернув помилку:\n<code>{e}</code>"
+            debug_info = f"❌ Деканат недоступний або повернув помилку:\n<code>{html.escape(str(e))}</code>"
             events = []
         
         if not events and not debug_info:
@@ -787,8 +821,7 @@ class ScheduleBot:
                 debug_info += "\n⚠️ На жаль, у локальному кеші також немає даних на цей період."
 
         if context and chat_id and debug_info and ("❌" in debug_info or "⚠️" in debug_info):
-            s = self.user_manager.get_user_settings(chat_id)
-            if getattr(s, 'debug_mode', False):
+            if self.can_send_debug(chat_id):
                 try:
                     await context.bot.send_message(
                         chat_id=chat_id, 
@@ -1062,19 +1095,25 @@ class ScheduleBot:
                 logger.error(f"Помилка під час відправки нагадувань для групи {group_id}: {ex}")
 
     async def start_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        msg_obj = update.effective_message
+        if not msg_obj:
+            return
         s = self.user_manager.get_user_settings(update.effective_chat.id)
-        msg = f"👋 Привіт!\n"
+        msg = "👋 Привіт!\n"
         if s.group_name:
-            msg += f"✅ Група: <b>{s.group_name}</b>\n"
+            msg += f"✅ Група: <b>{html.escape(s.group_name)}</b>\n"
         else:
             msg += "⚠️ Напишіть: <code>/group Назва</code>\n"
-        await update.message.reply_text(msg, parse_mode=ParseMode.HTML, reply_markup=self.get_main_keyboard(), disable_notification=True)
+        await msg_obj.reply_text(msg, parse_mode=ParseMode.HTML, reply_markup=self.get_main_keyboard(), disable_notification=True)
 
     async def group_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        msg_obj = update.effective_message
+        if not msg_obj:
+            return
         if not await self._is_user_admin(update):
-            return await update.message.reply_text("⛔ Тільки адміністратори чату можуть змінювати групу.")
+            return await msg_obj.reply_text("⛔ Тільки адміністратори чату можуть змінювати групу.")
         if not context.args:
-            return await update.message.reply_text("❌ Приклад: `/group КІ-24-1`", parse_mode=ParseMode.MARKDOWN)
+            return await msg_obj.reply_text("❌ Приклад: `/group КІ-24-1`", parse_mode=ParseMode.MARKDOWN)
             
         group_name = " ".join(context.args)
         group_id, error_message = NungParser.get_group_id(group_name)
@@ -1083,9 +1122,34 @@ class ScheduleBot:
             self.user_manager.update_user_group(update.effective_chat.id, group_name.upper(), group_id)
             events = await self._get_events(group_id, context=context, chat_id=update.effective_chat.id, group_name=group_name.upper())
             self.cache_manager.update_and_detect_changes(group_id, events)
-            await update.message.reply_text(f"✅ Збережено: <b>{group_name.upper()}</b>", parse_mode=ParseMode.HTML, reply_markup=self.get_main_keyboard())
+            await msg_obj.reply_text(f"✅ Збережено: <b>{html.escape(group_name.upper())}</b>", parse_mode=ParseMode.HTML, reply_markup=self.get_main_keyboard())
         else:
-            await update.message.reply_text(f"❌ <b>Помилка:</b> {error_message}", parse_mode=ParseMode.HTML)
+            await msg_obj.reply_text(f"❌ <b>Помилка:</b> {html.escape(error_message)}", parse_mode=ParseMode.HTML)
+
+    async def debug_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        msg_obj = update.effective_message
+        if not msg_obj or not update.effective_chat:
+            return
+        chat_id = update.effective_chat.id
+        if not self.can_manage_global_debug(chat_id):
+            return await msg_obj.reply_text("⛔ Керування дебагом доступне лише адміністратору в особистих повідомленнях.")
+
+        arg = context.args[0].strip().lower() if context.args else ""
+        if arg in ("off", "0", "false", "викл", "вимк"):
+            self.set_global_debug(False)
+            return await msg_obj.reply_text("🔇 <b>Глобальний дебаг повністю ВИМКНЕНО</b> для всіх чатів.", parse_mode=ParseMode.HTML)
+        elif arg in ("on", "1", "true", "вкл", "увімк"):
+            self.set_global_debug(True)
+            self.user_manager.update_user_setting(chat_id, 'debug_mode', True)
+            return await msg_obj.reply_text("🛠 <b>Глобальний дебаг УВІМКНЕНО</b> (сповіщення про помилки надходитимуть лише вам в особисті).", parse_mode=ParseMode.HTML)
+        else:
+            new_state = not self.global_debug
+            self.set_global_debug(new_state)
+            if new_state:
+                self.user_manager.update_user_setting(chat_id, 'debug_mode', True)
+                return await msg_obj.reply_text("🛠 <b>Глобальний дебаг УВІМКНЕНО</b> (лише в особисті повідомлення).", parse_mode=ParseMode.HTML)
+            else:
+                return await msg_obj.reply_text("🔇 <b>Глобальний дебаг повністю ВИМКНЕНО</b> для всіх чатів.", parse_mode=ParseMode.HTML)
 
     async def _send_schedule_image(self, update: Update, events: List[ScheduleEvent], date_obj: date, mode: str, caption: str):
         if not self.image_generator:
@@ -1148,9 +1212,12 @@ class ScheduleBot:
             await update.effective_chat.send_photo(photo=bio, caption=full_caption, reply_markup=kb, parse_mode=ParseMode.HTML, disable_notification=True)
             
     async def _generic_schedule_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE, mode='today', target_date=None):
+        msg_obj = update.effective_message
+        if not msg_obj:
+            return
         s = self.user_manager.get_user_settings(update.effective_chat.id)
         if not s.group_id:
-            return await update.effective_message.reply_text("⚠️ Оберіть групу: `/group Назва`")
+            return await msg_obj.reply_text("⚠️ Оберіть групу: `/group Назва`")
 
         now = datetime.now(TIMEZONE).date()
         if not target_date:
@@ -1189,23 +1256,27 @@ class ScheduleBot:
         await self._generic_schedule_command(update, context, 'week')
 
     async def date_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        msg_obj = update.effective_message
+        if not msg_obj:
+            return
         if not context.args:
-            return await update.message.reply_text("📅 Формат: `/date 19.12`", parse_mode=ParseMode.MARKDOWN)
+            return await msg_obj.reply_text("📅 Формат: `/date 19.12`", parse_mode=ParseMode.MARKDOWN)
         try:
             day, month = map(int, context.args[0].split('.'))
             target_date = date(datetime.now(TIMEZONE).year, month, day)
         except ValueError:
-            return await update.message.reply_text("❌ Невірний формат. Приклад: `/date 19.12`", parse_mode=ParseMode.MARKDOWN)
+            return await msg_obj.reply_text("❌ Невірний формат. Приклад: `/date 19.12`", parse_mode=ParseMode.MARKDOWN)
 
         await self._generic_schedule_command(update, context, 'date', target_date)
 
     async def electives_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        msg_obj = update.effective_message
+        if not msg_obj:
+            return
         s = self.user_manager.get_user_settings(update.effective_chat.id)
         if not s.group_id:
             msg = "⚠️ Спочатку оберіть групу: /group"
-            if update.callback_query:
-                return await update.callback_query.message.reply_text(msg)
-            return await update.message.reply_text(msg)
+            return await msg_obj.reply_text(msg)
 
         now = datetime.now(TIMEZONE).date()
         events = await self._get_events(s.group_id, context=context, chat_id=update.effective_chat.id, group_name=s.group_name, start_date=now, end_date=now + timedelta(days=180))
@@ -1217,9 +1288,7 @@ class ScheduleBot:
 
         if not electives:
             msg = "📚 У вашій групі не знайдено предметів з *(в) на найближчий семестр."
-            if update.callback_query:
-                return await update.callback_query.message.reply_text(msg)
-            return await update.message.reply_text(msg)
+            return await msg_obj.reply_text(msg)
 
         keyboard = []
         disabled_list = getattr(s, 'disabled_electives', [])
@@ -1239,21 +1308,24 @@ class ScheduleBot:
                 await update.callback_query.message.delete()
                 await update.effective_chat.send_message(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.HTML, disable_notification=True)
         else:
-            await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.HTML)
+            await msg_obj.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.HTML)
 
     async def search_all_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        msg_obj = update.effective_message
+        if not msg_obj:
+            return
         if not context.args:
-            return await update.message.reply_text("🔍 Приклад: `/search_all Коваль`")
+            return await msg_obj.reply_text("🔍 Приклад: `/search_all Коваль`", parse_mode=ParseMode.MARKDOWN)
 
         result = await asyncio.to_thread(NungParser.search_global, " ".join(context.args))
 
         if result.get("status") == "error":
-            error_msg = f"❌ <b>Помилка пошуку</b>\n\n⚠️ Суть: <code>{result['message']}</code>\n\n<i>Спробуйте пізніше.</i>"
-            return await update.message.reply_text(error_msg, parse_mode=ParseMode.HTML)
+            error_msg = f"❌ <b>Помилка пошуку</b>\n\n⚠️ Суть: <code>{html.escape(str(result['message']))}</code>\n\n<i>Спробуйте пізніше.</i>"
+            return await msg_obj.reply_text(error_msg, parse_mode=ParseMode.HTML)
 
         results = result.get("data", [])
         if not results:
-            return await update.message.reply_text("❌ Нічого не знайдено.")
+            return await msg_obj.reply_text("❌ Нічого не знайдено.")
 
         keyboard = []
         for res in results:
@@ -1263,28 +1335,34 @@ class ScheduleBot:
             keyboard.append([InlineKeyboardButton(btn_text, callback_data=callback_data)])
 
         keyboard.append([InlineKeyboardButton("❌ Скасувати", callback_data="delete_msg")])
-        await update.message.reply_text(f"🔍 Знайдено {len(results)}:", reply_markup=InlineKeyboardMarkup(keyboard), disable_notification=True)
+        await msg_obj.reply_text(f"🔍 Знайдено {len(results)}:", reply_markup=InlineKeyboardMarkup(keyboard), disable_notification=True)
 
     async def search_local_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        msg_obj = update.effective_message
+        if not msg_obj:
+            return
         s = self.user_manager.get_user_settings(update.effective_chat.id)
         if not s.group_id:
-            return await update.message.reply_text("⚠️ Оберіть групу.")
+            return await msg_obj.reply_text("⚠️ Оберіть групу.")
         if not context.args:
-            return await update.message.reply_text("🔍 Приклад: `/search Математика`", parse_mode=ParseMode.MARKDOWN)
+            return await msg_obj.reply_text("🔍 Приклад: `/search Математика`", parse_mode=ParseMode.MARKDOWN)
 
         query = " ".join(context.args)
         events = await self._get_events(s.group_id, context=context, chat_id=update.effective_chat.id, group_name=s.group_name)
         found = [e for e in events if e.matches_query(query) and e.start_time.date() >= datetime.now(TIMEZONE).date()]
         if not found:
-            return await update.message.reply_text("📭 Нічого не знайдено.")
+            return await msg_obj.reply_text("📭 Нічого не знайдено.")
 
-        text = f"🔍 Результати для '{query}':\n\n"
+        text = f"🔍 Результати для '{html.escape(query)}':\n\n"
         for e in found[:10]:
             text += self.formatter._build_event_details(e) + f"\n📆 {e.start_time.strftime('%d.%m')} {e.start_time.strftime('%H:%M')}\n\n"
         for part in self.formatter.split_long_message(text):
-            await update.message.reply_text(part, parse_mode=ParseMode.HTML, disable_web_page_preview=True, disable_notification=True)
+            await msg_obj.reply_text(part, parse_mode=ParseMode.HTML, disable_web_page_preview=True, disable_notification=True)
 
     async def notifications_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        msg_obj = update.effective_message
+        if not msg_obj:
+            return
         chat_id = update.effective_chat.id
         s = self.user_manager.get_user_settings(chat_id)
         is_admin = await self._is_user_admin(update)
@@ -1302,10 +1380,12 @@ class ScheduleBot:
                 reminders_enabled = getattr(s, 'class_reminders', True)
                 kb_rows.append([InlineKeyboardButton(f"Нагадування за 5 хв {'✅' if reminders_enabled else '❌'}", callback_data="toggle_reminders")])
 
-            kb_rows.append([InlineKeyboardButton(f"Режим дебагу 🛠️ {'✅' if getattr(s, 'debug_mode', False) else '❌'}", callback_data="toggle_debug")])
+            # Глобальне керування дебагом (тільки в приватних чатах і тільки для адміна)
+            if self.can_manage_global_debug(chat_id):
+                kb_rows.append([InlineKeyboardButton(f"Глобальний дебаг 🛠️ {'✅' if self.global_debug else '❌'}", callback_data="toggle_debug")])
 
         kb_rows.append([InlineKeyboardButton("◀️ Назад", callback_data="back")])
-        text = f"⚙️ Група: <b>{s.group_name}</b>"
+        text = f"⚙️ Група: <b>{html.escape(s.group_name or 'Не обрано')}</b>"
         if not is_admin and update.effective_chat.type != ChatType.PRIVATE:
             text += "\n🔒 <i>Налаштування доступні лише адміністраторам.</i>"
 
@@ -1316,7 +1396,7 @@ class ScheduleBot:
                 await update.callback_query.message.delete()
                 await update.effective_chat.send_message(text, reply_markup=InlineKeyboardMarkup(kb_rows), parse_mode=ParseMode.HTML, disable_notification=True)
         else:
-            await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup(kb_rows), parse_mode=ParseMode.HTML)
+            await msg_obj.reply_text(text, reply_markup=InlineKeyboardMarkup(kb_rows), parse_mode=ParseMode.HTML)
 
     def get_main_keyboard(self):
         return InlineKeyboardMarkup([
@@ -1389,14 +1469,23 @@ class ScheduleBot:
                 await self.notifications_command(update, context)
                 return
 
+            if data == "toggle_debug":
+                chat_id = update.effective_chat.id
+                if not self.can_manage_global_debug(chat_id):
+                    return await query.answer("⛔ Керування дебагом доступне лише адміну в особистих повідомленнях!", show_alert=True)
+                new_debug_state = not self.global_debug
+                self.set_global_debug(new_debug_state)
+                if new_debug_state:
+                    self.user_manager.update_user_setting(chat_id, 'debug_mode', True)
+                await self.notifications_command(update, context)
+                return
+
             if data == "toggle_changes":
                 setting = "change_notifications"
             elif data == "toggle_daily":
                 setting = "daily_notifications"
             elif data == "toggle_weekly":
                 setting = "weekly_notifications"
-            elif data == "toggle_debug":
-                setting = "debug_mode"
             elif data == "toggle_reminders":
                 if update.effective_chat.id < 0:
                     return await query.answer("Ця функція доступна лише в приватних повідомленнях!", show_alert=True)
@@ -1448,20 +1537,42 @@ class ScheduleBot:
                     await query.message.chat.send_photo(photo=bio, caption=f"Розклад: {obj_id}", reply_markup=kb, disable_notification=True)
                     
 async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    # Ігноруємо тимчасові мережеві збої / перезапуски Heroku без спаму в чати
+    if isinstance(context.error, (NetworkError, TimedOut, RetryAfter, Conflict)):
+        logger.warning(f"Transient Telegram error: {context.error}")
+        return
+
     logger.error("Exception while handling an update:", exc_info=context.error)
-    
+
+    if isinstance(update, Update) and update.callback_query:
+        try:
+            await update.callback_query.answer()
+        except Exception:
+            pass
+
+    bot_instance: Optional[ScheduleBot] = context.bot_data.get('bot_instance')
+    if not bot_instance or not bot_instance.global_debug:
+        # Якщо глобальний дебаг вимкнено — взагалі нічого не надсилаємо в Telegram
+        return
+
+    chat_id = update.effective_chat.id if (isinstance(update, Update) and update.effective_chat) else None
+    target_chat_id = ADMIN_CHAT_ID if ADMIN_CHAT_ID is not None else chat_id
+
+    if not target_chat_id or not bot_instance.can_send_debug(target_chat_id):
+        return
+
     tb_list = traceback.format_exception(None, context.error, context.error.__traceback__)
     tb_string = "".join(tb_list)
-    
-    error_msg = f"🚨 <b>КРАШ БОТА!</b> 🚨\n\n<pre><code class='language-python'>{html.escape(tb_string[-3000:])}</code></pre>"
-    
-    if isinstance(update, Update) and update.effective_chat:
-        try:
-            if update.callback_query:
-                await update.callback_query.answer()
-            await context.bot.send_message(chat_id=update.effective_chat.id, text=error_msg, parse_mode=ParseMode.HTML)
-        except Exception as e:
-            logger.error(f"Не зміг відправити помилку: {e}")
+    source_info = f" (чат: <code>{chat_id}</code>)" if chat_id and chat_id != target_chat_id else ""
+    error_msg = (
+        f"🚨 <b>КРАШ БОТА!</b>{source_info} 🚨\n\n"
+        f"<pre><code class='language-python'>{html.escape(tb_string[-3000:])}</code></pre>"
+    )
+
+    try:
+        await context.bot.send_message(chat_id=target_chat_id, text=error_msg, parse_mode=ParseMode.HTML, disable_notification=True)
+    except Exception as e:
+        logger.error(f"Не зміг відправити помилку: {e}")
 
 def main():
     if not BOT_TOKEN:
@@ -1474,6 +1585,7 @@ def main():
     application.add_handler(CommandHandler("start", bot.start_command))
     application.add_handler(CommandHandler("group", bot.group_command))
     application.add_handler(CommandHandler("settings", bot.notifications_command))
+    application.add_handler(CommandHandler("debug", bot.debug_command))
     application.add_handler(CommandHandler("search_all", bot.search_all_command))
     application.add_handler(CommandHandler("search", bot.search_local_command))
     application.add_handler(CommandHandler("date", bot.date_command))
