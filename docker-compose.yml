@@ -1,0 +1,35 @@
+services:
+  bot:
+    image: ghcr.io/dr34mchas3r/ifntuogrozkladtelegrambot:${IMAGE_TAG:-latest}
+    pull_policy: missing
+    build: .
+    environment:
+      BOT_TOKEN: ${BOT_TOKEN:?Set BOT_TOKEN in .env}
+      DATABASE_URL: "postgresql://${POSTGRES_USER:-ifntuog}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-ifntuog}"
+      DATABASE_SSLMODE: disable
+      DEBUG_MODE: ${DEBUG_MODE:-false}
+      ADMIN_CHAT_ID: ${ADMIN_CHAT_ID:-}
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    init: true
+
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ifntuog}
+      POSTGRES_USER: ${POSTGRES_USER:-ifntuog}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  postgres_data:

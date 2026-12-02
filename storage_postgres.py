@@ -15,7 +15,8 @@ def get_db_connection():
         raise RuntimeError("DATABASE_URL не знайдено в змінних середовища.")
     if db_url.startswith("postgres://"):
         db_url = db_url.replace("postgres://", "postgresql://", 1)
-    return psycopg2.connect(db_url, sslmode="require")
+    sslmode = os.getenv("DATABASE_SSLMODE", "require")
+    return psycopg2.connect(db_url, sslmode=sslmode)
 
 class UserSettings:
     def __init__(self, chat_id: int):

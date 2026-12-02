@@ -21,44 +21,107 @@ Telegram-бот для перегляду розкладу Івано-Франк
 
 - Python 3.10 або новіший (рекомендовано; версію Python окремо не закріплено в requirements.txt).
 - Доступ до Telegram Bot API та токен, створений через [@BotFather](https://t.me/BotFather).
-- PostgreSQL і рядок підключення `DATABASE_URL`.
+- Для запуску в контейнері: Docker Engine і Docker Compose v2 (наприклад, Docker Desktop).
+- Для локального запуску без Docker: PostgreSQL і рядок підключення `DATABASE_URL`.
 
-## Встановлення та запуск
+## Запуск у Docker
 
-```bash
+Клонуйте репозиторій і перейдіть до його каталогу:
+
+```shell
 git clone https://github.com/Dr34mChas3r/IFNTUOGrozkladTELEGRAMbot.git
 cd IFNTUOGrozkladTELEGRAMbot
-python -m venv .venv
 ```
 
-Активуйте віртуальне середовище, а тоді встановіть залежності:
+Якщо `.env` ще немає, створіть його з прикладу:
 
-```bash
-# Windows PowerShell
-.\.venv\Scripts\Activate.ps1
+```powershell
+Copy-Item .env.example .env
+```
 
-# macOS/Linux
-source .venv/bin/activate
+Якщо `.env` уже містить токен, не перезаписуйте його — додайте потрібні змінні вручну.
 
+Відредагуйте `.env` і задайте:
+
+- `BOT_TOKEN` — токен бота від BotFather.
+- `POSTGRES_PASSWORD` — довгий випадковий пароль (щонайменше 32 літери й цифри) для PostgreSQL.
+- `POSTGRES_DB` і `POSTGRES_USER` — необов'язкові назва бази й користувач; за замовчуванням `ifntuog`.
+- `DEBUG_MODE` — необов'язково, `true` для глобального режиму налагодження; за замовчуванням `false`.
+- `ADMIN_CHAT_ID` — необов'язково, Telegram ID адміністратора для повідомлень налагодження.
+
+Docker Compose запускає окремі контейнери бота й PostgreSQL та створює внутрішню мережу між ними. Порт бази даних назовні не відкривається. Для цього внутрішнього з'єднання SSL вимкнений; дані PostgreSQL зберігаються в Docker volume `postgres_data`. Не публікуйте `.env` і не вбудовуйте секрети в Docker-образ.
+
+Завантажте опублікований образ і запустіть бота у фоні:
+
+```shell
+docker compose pull
+docker compose up -d
+```
+
+Для локального запуску з кодом поточної гілки замість опублікованого образу виконайте `docker compose up --build -d`.
+
+Переглянути логи та зупинити контейнер можна командами:
+
+```shell
+docker compose logs -f bot
+docker compose down
+```
+
+`docker compose down` зупиняє контейнери, але зберігає дані бази. Щоб видалити також базу з усіма її даними, виконайте:
+
+```shell
+docker compose down -v
+```
+
+Бот працює через Telegram long polling, тому порти відкривати не потрібно. Файл шрифту `Roboto-Regular.ttf` включений в образ.
+
+## Реліз і публікація образу в GHCR
+
+Після публікації звичайного (не попереднього) GitHub Release workflow [publish-container.yml](./.github/workflows/publish-container.yml) автоматично збирає образ і публікує його у GitHub Container Registry:
+
+- `ghcr.io/dr34mchas3r/ifntuogrozkladtelegrambot:<тег-релізу>`
+- `ghcr.io/dr34mchas3r/ifntuogrozkladtelegrambot:latest`
+
+Для створення релізу додайте тег на кшталт `v1.0.0` і опублікуйте GitHub Release для цього тегу. Публікація запускається автоматично; вручну завантажувати Docker-образ до Release Assets не потрібно.
+
+Після першої успішної публікації пакет GHCR за замовчуванням може бути приватним. Щоб користувачі могли завантажувати образ без автентифікації, відкрийте налаштування пакета в GitHub Packages і змініть його видимість на **Public**. Якщо пакет залишити приватним, користувачам потрібно виконати `docker login ghcr.io` з GitHub Personal Access Token, що має `read:packages`.
+
+### Встановлення опублікованого релізу
+
+Завантажте код потрібного релізу (замініть `v1.0.0` на його тег):
+
+```shell
+git clone --depth 1 --branch v1.0.0 https://github.com/Dr34mChas3r/IFNTUOGrozkladTELEGRAMbot.git
+cd IFNTUOGrozkladTELEGRAMbot
+```
+
+Створіть `.env` за інструкціями вище. `IMAGE_TAG=latest` завантажує останній стабільний образ; щоб закріпити конкретну версію, встановіть, наприклад, `IMAGE_TAG=v1.0.0`. Потім завантажте й запустіть образ:
+
+```shell
+docker compose pull
+docker compose up -d
+```
+
+Щоб оновити встановлену версію, змініть `IMAGE_TAG` у `.env`, а потім знову виконайте `docker compose pull` і `docker compose up -d`.
+
+## Локальний запуск без Docker
+
+Створіть віртуальне середовище та встановіть залежності:
+
+```shell
+python -m venv .venv
 python -m pip install -r requirements.txt
 ```
 
-Створіть у корені проєкту файл `.env` (не додавайте його до Git) і заповніть власними значеннями:
+Створіть `.env`, задайте `BOT_TOKEN` і `DATABASE_URL` зовнішньої PostgreSQL, а тоді запустіть:
 
-```env
-BOT_TOKEN=токен_від_BotFather
-DATABASE_URL=postgresql://користувач:пароль@хост:5432/назва_бази
-```
-
-Підключення до PostgreSQL виконується з обов'язковим SSL. Переконайтеся, що база доступна з середовища, де запускається бот.
-
-Запустіть бота з кореня проєкту:
-
-```bash
+```shell
 python bot_global.py
 ```
 
-Файл шрифту `Roboto-Regular.ttf` постачається в репозиторії. Якщо його не вдасться завантажити, генератор використовує стандартний шрифт Pillow; вигляд кирилиці та емодзі при цьому може відрізнятися.
+Для зовнішньої PostgreSQL SSL використовується за замовчуванням. За потреби режим можна задати змінною `DATABASE_SSLMODE`; для локальної БД без SSL встановіть `DATABASE_SSLMODE=disable`.
+
+На Windows PowerShell для активації середовища використайте `.\.venv\Scripts\Activate.ps1`; на macOS/Linux — `source .venv/bin/activate`.
 
 ## Команди
 
@@ -99,12 +162,16 @@ image_gen.py        Генерація зображень розкладу
 storage_postgres.py Налаштування користувачів і кеш у PostgreSQL
 Roboto-Regular.ttf Шрифт для зображень
 requirements.txt    Залежності Python
+Dockerfile          Збірка образу бота
+docker-compose.yml  Запуск контейнера через Docker Compose
+.env.example       Приклад змінних середовища
+.github/workflows  Автоматична публікація Docker-образу в GHCR
 README.md           Документація проєкту
 ```
 
 ## Розгортання
 
-Бот працює через long polling. Для постійної роботи розмістіть його на сервері або іншому хостингу, який підтримує фонові процеси та PostgreSQL; задайте `BOT_TOKEN` і `DATABASE_URL` у змінних середовища. У репозиторії немає готового `Procfile`, Dockerfile чи конфігурації systemd — за потреби їх потрібно створити для обраного хостингу.
+Бот і PostgreSQL запускаються через Docker Compose. Політика `restart: unless-stopped` автоматично перезапускає сервіси після збою або перезавантаження хоста, якщо їх не зупинили вручну. Регулярно створюйте резервні копії PostgreSQL: Docker volume зберігає дані при звичайному `docker compose down`, але не замінює резервне копіювання.
 
 ## Примітки
 
